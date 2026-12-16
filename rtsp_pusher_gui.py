@@ -108,9 +108,9 @@ class App:
         self.cli = find_cli()
         self._live_addrs = []     # 从日志解析到的拉流地址
 
-        root.title("RTSP 推流测试工具  —  把视频变成 RTSP / 云端直播流")
-        root.geometry("1000x960")
-        root.minsize(860, 780)
+        root.title("RTSP 推流工作台")
+        root.geometry(f"1080x{min(790, root.winfo_screenheight()-90)}")
+        root.minsize(950, 600)
 
         self._build_ui()
         self.on_mode()
@@ -122,29 +122,61 @@ class App:
 
     # ------------------------------------------------------------ UI
     def _build_ui(self):
-        pad = {"padx": 10, "pady": 6}
+        style = ttk.Style()
+        style.theme_use("clam")
+        ink, teal, paper = "#193146", "#00796E", "#EFF4F7"
+        font = ("Microsoft YaHei UI", -14)
+        style.configure(".", background="white", foreground=ink, font=font)
+        style.configure("TLabelframe", bordercolor="#D8E3EB", relief="solid")
+        style.configure("TLabelframe.Label", foreground=teal, font=(font[0], -16, "bold"))
+        style.configure("TButton", background="#EAF1F5", borderwidth=0, padding=(9, 6))
+        style.map("TButton", background=[("active", "#D8E7EF")])
+        style.configure("Go.TButton", background=teal, foreground="white", padding=(18, 9))
+        style.map("Go.TButton", background=[("disabled", "#CEDADE"), ("active", "#006459")])
+        style.configure("Treeview", rowheight=32, borderwidth=0)
+        style.configure("Treeview.Heading", background=paper, padding=5)
+        style.map("Treeview", background=[("selected", "#CCF2EA")], foreground=[("selected", ink)])
+        style.configure("TEntry", padding=5)
+        self.root.configure(bg=paper)
+        act = tk.Frame(self.root, bg="#142D42", padx=18, pady=12)
+        act.pack(fill="x")
+        tk.Label(act, text="RTSP  /  推流工作台", font=(font[0], -21, "bold"),
+                 fg="white", bg=act["bg"]).pack(side="left")
+        self.status_var = tk.StringVar(value="就绪")
+        tk.Label(act, textvariable=self.status_var, bg=act["bg"], fg="#7CE5CC",
+                 font=font).pack(side="left", padx=20)
+        self.btn_start = ttk.Button(act, text="开始推流", style="Go.TButton", command=self.start)
+        self.btn_start.pack(side="right")
+        self.btn_stop = ttk.Button(act, text="停止推流", command=self.stop, state="disabled")
+        self.btn_stop.pack(side="right", padx=10)
+        right = tk.Frame(self.root, bg=paper)
+        right.pack(side="right", fill="y", padx=(0, 14), pady=8)
+        left = tk.Frame(self.root, bg=paper)
+        left.pack(fill="both", expand=True, padx=14, pady=8)
+        pad = {"padx": 0, "pady": 5}
 
         # ===== 视频来源 =====
-        src = ttk.LabelFrame(self.root, text=" 第一步：选择视频 ")
-        src.pack(fill="x", **pad)
+        src = ttk.LabelFrame(left, text=" 视频列表 ")
+        src.pack(fill="both", expand=True, **pad)
 
         row1 = ttk.Frame(src)
         row1.pack(fill="x", padx=10, pady=(8, 4))
         ttk.Label(row1, text="视频目录：").pack(side="left")
         self.dir_var = tk.StringVar()
         ent = ttk.Entry(row1, textvariable=self.dir_var)
+        ent.bind("<Return>", lambda _: self.load_dir(self.dir_var.get()))
         ent.pack(side="left", fill="x", expand=True, padx=(0, 6))
         ttk.Button(row1, text="浏览目录…", command=self.choose_dir, width=12).pack(side="left")
         ttk.Button(row1, text="选择文件…", command=self.choose_files, width=12).pack(side="left", padx=(6, 0))
 
         row2 = ttk.Frame(src)
-        row2.pack(fill="x", padx=10, pady=(0, 8))
+        row2.pack(fill="both", expand=True, padx=10, pady=(0, 8))
         cols = ("name", "size", "res")
-        self.tree = ttk.Treeview(row2, columns=cols, show="headings", height=5, selectmode="extended")
-        self.tree.heading("name", text="视频文件（可多选，Ctrl/Shift）")
+        self.tree = ttk.Treeview(row2, columns=cols, show="headings", height=3, selectmode="extended")
+        self.tree.heading("name", text="文件名 · Ctrl / Shift 多选")
         self.tree.heading("size", text="大小")
         self.tree.heading("res", text="分辨率")
-        self.tree.column("name", width=430, anchor="w")
+        self.tree.column("name", width=230, anchor="w")
         self.tree.column("size", width=90, anchor="e")
         self.tree.column("res", width=110, anchor="center")
         sb = ttk.Scrollbar(row2, orient="vertical", command=self.tree.yview)
@@ -162,20 +194,22 @@ class App:
         self.tree.bind("<<TreeviewSelect>>", lambda e: self.update_count())
 
         # ===== 推流方式 =====
-        mode = ttk.LabelFrame(self.root, text=" 第二步：推流方式 ")
+        mode = ttk.LabelFrame(right, text=" 推流方式 ", width=392)
+        mode.pack_propagate(False)
+        mode.configure(height=165)
         mode.pack(fill="x", **pad)
 
         mr = ttk.Frame(mode)
-        mr.pack(fill="x", padx=10, pady=(8, 2))
+        mr.pack(fill="x", padx=10, pady=(4, 2))
         self.mode = tk.StringVar(value="local")
-        ttk.Radiobutton(mr, text="本地 RTSP（服务器同网段）", value="local",
+        ttk.Radiobutton(mr, text="本地 RTSP", value="local",
                         variable=self.mode, command=self.on_mode).pack(side="left")
-        ttk.Radiobutton(mr, text="推送到云端（异地测试，RTMP/SRT）", value="push",
-                        variable=self.mode, command=self.on_mode).pack(side="left", padx=18)
-        ttk.Radiobutton(mr, text="云端流转本地 RTSP", value="relay",
+        ttk.Radiobutton(mr, text="云端推流", value="push",
+                        variable=self.mode, command=self.on_mode).pack(side="left", padx=10)
+        ttk.Radiobutton(mr, text="云端转 RTSP", value="relay",
                         variable=self.mode, command=self.on_mode).pack(side="left")
 
-        ur = ttk.Frame(mode)
+        ur = self.url_row = ttk.Frame(mode)
         ur.pack(fill="x", padx=10, pady=(4, 2))
         self.url_label = ttk.Label(ur, text="地址：", width=10)
         self.url_label.pack(side="left")
@@ -187,36 +221,39 @@ class App:
         self.btn_probe.pack(side="left")
 
         self.mode_hint = ttk.Label(mode, text="把本地视频推成 RTSP 流，供同网段的分析服务器拉流。",
-                                   foreground="#888")
+                                   foreground="#50697D", wraplength=350)
         self.mode_hint.pack(fill="x", padx=12, pady=(0, 8))
 
         # ===== 参数 =====
-        opt = ttk.LabelFrame(self.root, text=" 第三步：参数 ")
+        opt = ttk.LabelFrame(right, text=" 输出与片段 ")
         opt.pack(fill="x", **pad)
 
         r = ttk.Frame(opt)
-        r.pack(fill="x", padx=10, pady=8)
+        r.pack(fill="x", padx=10, pady=5)
         ttk.Label(r, text="端口：").pack(side="left")
         self.port_var = tk.StringVar(value="8554")
-        ttk.Entry(r, textvariable=self.port_var, width=8).pack(side="left")
+        self.port_entry = ttk.Entry(r, textvariable=self.port_var, width=8)
+        self.port_entry.pack(side="left")
         ttk.Label(r, text="  流名前缀：").pack(side="left")
         self.path_var = tk.StringVar(value="video")
-        ttk.Entry(r, textvariable=self.path_var, width=10).pack(side="left")
-        ttk.Label(r, text="（多路时自动命名为 video1、video2…）",
-                  foreground="#888").pack(side="left", padx=(4, 0))
-
+        self.path_entry = ttk.Entry(r, textvariable=self.path_var, width=10)
+        self.path_entry.pack(side="left")
         r2 = ttk.Frame(opt)
         r2.pack(fill="x", padx=10, pady=(0, 8))
         self.copy_var = tk.BooleanVar(value=True)
         self.noaudio_var = tk.BooleanVar(value=False)
         self.loop_var = tk.BooleanVar(value=True)
         self.reconnect_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(r2, text="原视频直推（含 H.265，不转码）", variable=self.copy_var).pack(side="left")
-        ttk.Checkbutton(r2, text="只推视频（丢弃音频）", variable=self.noaudio_var).pack(side="left", padx=16)
-        ttk.Checkbutton(r2, text="循环播放", variable=self.loop_var).pack(side="left", padx=16)
-        ttk.Checkbutton(r2, text="断线自动重连（云端）", variable=self.reconnect_var).pack(side="left", padx=16)
+        self.options = []
+        for i, (label, var) in enumerate([
+            ("原视频直推", self.copy_var), ("仅视频", self.noaudio_var),
+            ("循环播放", self.loop_var), ("断线重连", self.reconnect_var)
+        ]):
+            button = ttk.Checkbutton(r2, text=label, variable=var)
+            button.grid(row=i // 2, column=i % 2, sticky="w", padx=(0, 44), pady=4)
+            self.options.append(button)
 
-        clip = ttk.Frame(opt)
+        clip = self.clip = ttk.Frame(opt)
         clip.pack(fill="x", padx=10, pady=(0, 8))
         ttk.Label(clip, text="片段开始：").pack(side="left")
         self.start_var = tk.StringVar()
@@ -224,34 +261,23 @@ class App:
         ttk.Label(clip, text="  片段结束：").pack(side="left")
         self.end_var = tk.StringVar()
         ttk.Entry(clip, textvariable=self.end_var, width=10).pack(side="left")
-        ttk.Label(clip, text="  格式 分:秒，如 10:00 = 10 分钟；长视频可填 1:10:00 = 1 小时 10 分钟", foreground="#666").pack(side="left", padx=10)
-        ttk.Label(opt, text="开始留空 = 从头播；结束留空 = 播到结尾。原视频直推按关键帧切入，时间可能略有偏差。",
-                  foreground="#666").pack(anchor="w", padx=10, pady=(0, 8))
-
-        # ===== 操作 =====
-        act = ttk.Frame(self.root)
-        act.pack(fill="x", **pad)
-        self.btn_start = ttk.Button(act, text="▶  开始推流", command=self.start)
-        self.btn_start.pack(side="left")
-        self.btn_stop = ttk.Button(act, text="■  停止推流", command=self.stop, state="disabled")
-        self.btn_stop.pack(side="left", padx=8)
-        self.status_var = tk.StringVar(value="就绪")
-        ttk.Label(act, textvariable=self.status_var, foreground="#0a6").pack(side="left", padx=12)
+        ttk.Label(opt, text="分:秒（10:00）或 时:分:秒（1:10:00）\n留空使用原片起止时间，直推按关键帧切入。",
+                  foreground="#50697D").pack(anchor="w", padx=10, pady=(0, 10))
 
         # ===== 拉流地址 =====
-        addr = ttk.LabelFrame(self.root, text=" 拉流地址（填到分析服务器） ")
-        addr.pack(fill="x", **pad)
+        addr = ttk.LabelFrame(right, text=" 输出地址 ")
+        addr.pack(fill="both", expand=True, **pad)
         arow = ttk.Frame(addr)
-        arow.pack(fill="x", padx=10, pady=8)
-        self.addr_text = tk.Text(arow, height=3, wrap="none", font=("Consolas", 10))
-        self.addr_text.pack(side="left", fill="x", expand=True)
+        arow.pack(fill="both", expand=True, padx=10, pady=4)
+        self.addr_text = tk.Text(arow, height=2, width=20, wrap="char", relief="flat", bg="#EFF7F6", padx=6, pady=6, font=("Consolas", 10))
+        self.addr_text.pack(side="left", fill="both", expand=True)
         self.addr_text.configure(state="disabled")
         ttk.Button(arow, text="复制", width=8, command=self.copy_addr).pack(side="left", padx=(6, 0))
 
         # ===== 日志（占满剩余空间）=====
-        lg = ttk.LabelFrame(self.root, text=" 运行日志 ")
+        lg = ttk.LabelFrame(left, text=" 运行日志 ")
         lg.pack(fill="both", expand=True, **pad)
-        self.log_text = tk.Text(lg, height=18, wrap="word", font=("Consolas", 10))
+        self.log_text = tk.Text(lg, height=6, width=30, bg="#142D42", fg="#D7EEEE", relief="flat", padx=10, pady=8, wrap="word", font=("Consolas", 10))
         lsc = ttk.Scrollbar(lg, orient="vertical", command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=lsc.set)
         self.log_text.pack(side="left", fill="both", expand=True, padx=(10, 0), pady=8)
@@ -259,7 +285,7 @@ class App:
 
     # ------------------------------------------------------------ 事件
     def log(self, msg):
-        self.log_text.insert("end", msg + "\n")
+        self.log_text.insert("end", self._mask(msg) + "\n")
         self.log_text.see("end")
 
     def choose_dir(self):
@@ -278,7 +304,7 @@ class App:
         for f in self.videos:
             self._insert_row(f)
         self.dir_var.set(os.path.dirname(files[0]))
-        self.update_count()
+        self.select_all()
         self.log(f"已选择 {len(self.videos)} 个视频文件")
 
     def load_dir(self, path):
@@ -355,7 +381,7 @@ class App:
             return
         self.root.clipboard_clear()
         self.root.clipboard_append(txt)
-        self.status_var.set("地址已复制到剪贴板")
+        self.log("地址已复制到剪贴板")
 
     def _set_addr(self, txt, append=False):
         self.addr_text.configure(state="normal")
@@ -367,28 +393,25 @@ class App:
     # ------------------------------------------------------------ 模式切换
     def on_mode(self):
         m = self.mode.get()
-        if m == "local":
-            self.url_label.configure(text="地址：")
-            self.url_entry.configure(state="disabled")
-            self.btn_probe.configure(state="disabled")
-            self.mode_hint.configure(
-                text="把本地视频推成 RTSP 流，供同网段的分析服务器拉流（最常用）。")
-        elif m == "push":
-            self.url_label.configure(text="推流地址：")
-            self.url_entry.configure(state="normal")
-            self.btn_probe.configure(state="disabled")
-            self.mode_hint.configure(
-                text="把视频推送到云端中转（rtmp://… 或 srt://…）。两种推流方式都是原样直推（copy），"
-                     "不改分辨率帧率。\n提示：8K 等超大码率素材请用 SRT 推流地址（RTMP 通道通常撑不住 30 Mbps 以上）。",
-                wraplength=940)
+        local, push = m == "local", m == "push"
+        if local:
+            self.url_row.pack_forget()
         else:
-            self.url_label.configure(text="拉流地址：")
-            self.url_entry.configure(state="normal")
-            self.btn_probe.configure(state="normal")
-            self.mode_hint.configure(
-                text="把云端拉流地址（rtmp/flv/m3u8/srt/rtsp）拉下来，转成本地 RTSP 流，"
-                     "供只能拉 RTSP 的服务器使用。",
-                wraplength=820)
+            self.url_row.pack(before=self.mode_hint, fill="x", padx=10, pady=4)
+        self.url_label.configure(text="推流地址" if push else "拉流地址", width=8)
+        self.url_entry.configure(state="normal")
+        self.btn_probe.configure(state="normal" if m == "relay" else "disabled")
+        self.mode_hint.configure(text={
+            "local": "同网段设备可通过输出地址拉流。多选视频时按前缀自动编号，如 video1、video2。",
+            "push": "选中一个视频，填写 RTMP 或 SRT 推流地址。云端使用原视频直推。",
+            "relay": "输入云端直播源，转成本地 RTSP。无需选择视频或设置片段。"
+        }[m])
+        for widget, enabled in zip(self.options, (local, True, m != "relay", push)):
+            widget.configure(state="normal" if enabled else "disabled")
+        for widget in self.clip.winfo_children():
+            widget.configure(state="disabled" if m == "relay" else "normal")
+        for widget in (self.port_entry, self.path_entry):
+            widget.configure(state="disabled" if push else "normal")
 
     def probe_url(self):
         """检测输入的拉流地址是否可用（不推流）。"""
@@ -406,7 +429,7 @@ class App:
         except Exception as e:
             messagebox.showerror("检测失败", str(e))
             return
-        threading.Thread(target=self._reader, args=(p,), daemon=True).start()
+        threading.Thread(target=self._reader, args=(p, True), daemon=True).start()
 
     def _base_cmd(self):
         if os.path.isfile(self.cli) and self.cli.lower().endswith(".exe"):
@@ -415,7 +438,8 @@ class App:
 
     @staticmethod
     def _mask(url):
-        return re.sub(r"((?:auth_key|token|key|secret)=)[^&\s]+", r"\1***", url, flags=re.I)
+        url = re.sub(r"(://)[^/\s@]+@", r"\1***@", url)
+        return re.sub(r"((?:auth_key|token|key|secret|passphrase|sign|password)=)[^&\s]+", r"\1***", url, flags=re.I)
 
     # ------------------------------------------------------------ 推流控制
     def start(self):
@@ -441,6 +465,9 @@ class App:
             if not sel:
                 messagebox.showwarning("未选择视频", "请先在列表中选中要推送的视频。")
                 return
+            if len(sel) != 1:
+                messagebox.showwarning("视频数量", "云端推流一次只能选择一个视频。")
+                return
             if not re.match(r"^(rtmp|rtmps|srt)://", url, re.I):
                 messagebox.showerror("推流地址不对",
                                      "推流地址应以 rtmp:// 或 srt:// 开头（如云端的 RTMP/SRT 推流地址）。")
@@ -451,7 +478,7 @@ class App:
                 return
 
         try:
-            port = int(self.port_var.get())
+            port = 8554 if mode == "push" else int(self.port_var.get())
             assert 1 <= port <= 65535
         except Exception:
             messagebox.showerror("端口无效", "端口应为 1~65535 之间的整数。")
@@ -508,12 +535,13 @@ class App:
             messagebox.showerror("启动失败", f"无法启动推流进程：\n{e}")
             return
 
+        self.stopping = False
         self.btn_start.configure(state="disabled")
         self.btn_stop.configure(state="normal")
         self.status_var.set("推流中…")
         threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
 
-    def _reader(self, proc):
+    def _reader(self, proc, probe=False):
         """逐行读取子进程输出（字节流，自适应解码），并把拉流地址提取出来。"""
         url_re = re.compile(r"(rtsp://[^\s\"]+)")
         try:
@@ -523,17 +551,19 @@ class App:
                     continue
                 self.q.put(("log", line))
                 m = url_re.search(line)
-                if m and ("->" in line or "rtsp://" in line):
+                if m and not probe:
                     self.q.put(("addr", m.group(1)))
         except Exception as e:
             self.q.put(("log", f"[读取输出异常] {e}"))
         proc.wait()
-        self.q.put(("done", proc.returncode))
+        if not probe:
+            self.q.put(("done", proc.returncode))
 
     def stop(self):
         if not self.proc or self.proc.poll() is not None:
             return
         self.status_var.set("正在停止…")
+        self.stopping = True
         self.log("正在停止推流 …")
         try:
             # /T 连子进程（mediamtx、ffmpeg）一起结束
@@ -559,7 +589,7 @@ class App:
                 elif kind == "done":
                     self.btn_start.configure(state="normal")
                     self.btn_stop.configure(state="disabled")
-                    self.status_var.set("已停止" if payload in (0, None) or payload >= 0 else f"已退出({payload})")
+                    self.status_var.set("已停止" if payload == 0 or self.stopping else f"已退出({payload})")
         except queue.Empty:
             pass
         self.root.after(200, self._poll_queue)
@@ -597,13 +627,13 @@ def main():
         with open(os.path.join(APP_DIR, "selftest_result.txt"), "w", encoding="utf-8") as f:
             f.write("\n".join(lines))
         return
-    root = tk.Tk()
     try:
         # 高 DPI 适配
         from ctypes import windll
         windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         pass
+    root = tk.Tk()
     # Tk 回调里的异常也要落盘，否则界面卡住时完全无线索
     root.report_callback_exception = log_exception
     try:
