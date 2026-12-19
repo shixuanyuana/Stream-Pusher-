@@ -108,7 +108,7 @@ class App:
         self.cli = find_cli()
         self._live_addrs = []     # 从日志解析到的拉流地址
 
-        root.title("RTSP 推流工作台")
+        root.title("RTSP 推流工作台 V1.7.3")
         root.geometry(f"1080x{min(790, root.winfo_screenheight()-90)}")
         root.minsize(950, 600)
 
@@ -228,7 +228,7 @@ class App:
         opt = ttk.LabelFrame(right, text=" 输出与片段 ")
         opt.pack(fill="x", **pad)
 
-        r = ttk.Frame(opt)
+        r = self.local_row = ttk.Frame(opt)
         r.pack(fill="x", padx=10, pady=5)
         ttk.Label(r, text="端口：").pack(side="left")
         self.port_var = tk.StringVar(value="8554")
@@ -238,7 +238,16 @@ class App:
         self.path_var = tk.StringVar(value="video")
         self.path_entry = ttk.Entry(r, textvariable=self.path_var, width=10)
         self.path_entry.pack(side="left")
-        r2 = ttk.Frame(opt)
+        self.cloud_row = ttk.Frame(opt)
+        self.cloud_fields = []
+        for values, width in [(("自动", "兼容", "原画"), 5), (("720p", "1080p"), 6),
+                              (("2500k", "1500k", "4000k", "6000k"), 6), (("25fps", "30fps", "20fps"), 6)]:
+            field = ttk.Combobox(self.cloud_row, values=values, width=width, state="readonly")
+            field.current(0)
+            field.pack(side="left", padx=2)
+            self.cloud_fields.append(field)
+        self.cloud_fields[0].bind("<<ComboboxSelected>>", lambda _: self.on_mode())
+        r2 = self.option_row = ttk.Frame(opt)
         r2.pack(fill="x", padx=10, pady=(0, 8))
         self.copy_var = tk.BooleanVar(value=True)
         self.noaudio_var = tk.BooleanVar(value=False)
@@ -394,6 +403,11 @@ class App:
     def on_mode(self):
         m = self.mode.get()
         local, push = m == "local", m == "push"
+        self.local_row.pack_forget()
+        self.cloud_row.pack_forget()
+        (self.cloud_row if push else self.local_row).pack(before=self.option_row, fill="x", padx=10, pady=5)
+        for field in self.cloud_fields[1:]:
+            field.configure(state="disabled" if self.cloud_fields[0].current() == 2 else "readonly")
         if local:
             self.url_row.pack_forget()
         else:
@@ -403,7 +417,7 @@ class App:
         self.btn_probe.configure(state="normal" if m == "relay" else "disabled")
         self.mode_hint.configure(text={
             "local": "同网段设备可通过输出地址拉流。多选视频时按前缀自动编号，如 video1、video2。",
-            "push": "选中一个视频，填写 RTMP 或 SRT 推流地址。云端使用原视频直推。",
+            "push": "自动模式下 RTMP 按需转 H.264，SRT 保留原画。下方参数仅在转码时生效。",
             "relay": "输入云端直播源，转成本地 RTSP。无需选择视频或设置片段。"
         }[m])
         for widget, enabled in zip(self.options, (local, True, m != "relay", push)):
@@ -512,6 +526,11 @@ class App:
                         self.copy_var.get(), self.noaudio_var.get(), self.loop_var.get(),
                         self.reconnect_var.get(), start, end)
 
+        if mode == "push":
+            profile, size, rate, fps = self.cloud_fields
+            cmd += ["--cloud-mode", ("auto", "safe", "copy")[profile.current()],
+                    "--cloud-size", ("1280x720", "1920x1080")[size.current()],
+                    "--cloud-rate", rate.get()[:-1], "--fps", fps.get()[:-3]]
         self.log_text.delete("1.0", "end")
         self._live_addrs = []
         if mode == "push":
@@ -589,7 +608,7 @@ class App:
                 elif kind == "done":
                     self.btn_start.configure(state="normal")
                     self.btn_stop.configure(state="disabled")
-                    self.status_var.set("已停止" if payload == 0 or self.stopping else f"已退出({payload})")
+                    self.status_var.set("已停止" if payload == 0 or self.stopping else f"异常退出 ({payload})，请查看日志")
         except queue.Empty:
             pass
         self.root.after(200, self._poll_queue)

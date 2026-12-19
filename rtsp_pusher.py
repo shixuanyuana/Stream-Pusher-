@@ -178,7 +178,7 @@ def probe_codec(ffprobe: str, video: str) -> dict:
     try:
         out = subprocess.run(
             [ffprobe, "-v", "error",
-             "-show_entries", "stream=index,codec_type,codec_name,width,height,bit_rate,avg_frame_rate",
+             "-show_entries", "stream=index,codec_type,codec_name,width,height,bit_rate,avg_frame_rate,pix_fmt",
              "-show_entries", "format=duration,bit_rate",
              "-of", "json", video],
             capture_output=True, text=True, timeout=20,
@@ -304,7 +304,7 @@ def prepare_videos(ffmpeg, stream_params, args):
 
 def mask_url(url: str) -> str:
     """日志里隐藏鉴权串，避免泄露（auth_key=xxx / token=xxx）。"""
-    return re.sub(r"((?:auth_key|token|key|secret)=)[^&\s]+", r"\1***", url, flags=re.I)
+    return re.sub(r"((?:auth_key|token|key|secret|passphrase|password|sign)=)[^&\s]+", r"\1***", url, flags=re.I)
 
 
 def url_scheme(url: str) -> str:
@@ -438,12 +438,7 @@ def probe_stream(ffprobe: str, url: str) -> int:
 
 
 def run_push(ffmpeg: str, ffprobe: str, videos: list, args) -> int:
-    """把本地视频推送到云端流媒体服务（RTMP/SRT）。
-
-    默认与原样直推（--copy）一致：视频一律 -c:v copy，
-    分辨率、帧率、编码格式全部保持原样，ffmpeg 只做"读文件 → 按原速发送"，
-    CPU 占用极低。只有显式加 --transcode 才会重新编码。
-    """
+    """RTMP 自动兼容，SRT 默认保留原视频。"""
     url = args.push_url.strip()
     scheme = url_scheme(url)
     if scheme not in ("rtmp", "rtmps", "srt"):
@@ -475,33 +470,12 @@ def run_push(ffmpeg: str, ffprobe: str, videos: list, args) -> int:
         + (f"  {kbps/1000:.1f} Mbps" if kbps else ""))
     log(f"音频编码: {audio_codec or '无/未知'}")
 
-    if kbps:
-        log(f"带宽要求: 上行需稳定 {kbps/1000:.0f} Mbps 以上（当前素材码率），"
-            "家宽上行不足会出现卡顿或云端断开。")
-
-    # 实测：主流云转发 RTMP 通道在 30 Mbps 左右可用，50 Mbps 会被断开；SRT 能扛住 8K/50Mbps
-    if scheme in ("rtmp", "rtmps") and kbps > 35000:
-        log("")
-        log(f"⚠ 强烈建议改用 SRT：当前素材 {kbps/1000:.0f} Mbps，"
-            "RTMP 通道通常撑不住这个码率（实测 30 Mbps 可推、50 Mbps 会被云端断开）。")
-        log("  云端控制台里找 SRT 推流地址（srt://…m=publish），SRT 能原样推 8K，同样 copy 不转码。")
-    # 超出 4K 的大画幅素材，即使码率不高，RTMP 也容易被云端在 1 分钟左右踢断（实测 8K/21Mbps 必断）
-    try:
-        if scheme in ("rtmp", "rtmps") and w * h > 4096 * 2400:
-            log("")
-            log(f"⚠ 当前是 {w}x{h}（超过 4K）素材：RTMP 通道实测会在推流约 60 秒后被云端断开，")
-            log("  而同样素材走 SRT 可长时间稳定推流。建议在云端控制台取 SRT 推流地址。")
-    except Exception:
-        pass
-
-    # RTMP 播放链路的兼容性要求比 RTSP 严格：多数平台只会把 H.264/AAC
-    # 识别成可播放流。之前无条件 copy H.265/非 AAC，常见表现就是“推上去了但拉不到”。
-    rtmp_compatible = scheme not in ("rtmp", "rtmps") or codec.lower() == "h264"
-    if scheme in ("rtmp", "rtmps") and not rtmp_compatible:
-        log(f"输入视频是 {codec or '未知'}，保持原编码；RTMP 服务端和播放器需支持该编码。")
-    if scheme in ("rtmp", "rtmps") and codec.lower() == "h264":
-        log("RTMP 视频编码兼容：H.264")
-
+    rtmp = scheme in ("rtmp", "rtmps")
+    auto = args.cloud_mode == "auto" and rtmp and not (args.copy or args.transcode)
+    safe = args.cloud_mode == "safe" or (auto and (
+        codec != "h264" or not isinstance(w, int) or not isinstance(h, int)
+        or w > 1920 or h > 1080 or not isinstance(fps, (int, float))
+        or fps > 30 or not kbps or kbps > 6000))
     fmt_args = ["-f", "flv"] if scheme in ("rtmp", "rtmps") else ["-f", "mpegts"]
 
     # SRT 抗弱网：附加 200ms 缓冲（丢包靠重传补，比走 TCP 的 RTMP 稳得多）
@@ -518,17 +492,54 @@ def run_push(ffmpeg: str, ffprobe: str, videos: list, args) -> int:
     if args.clip_duration:
         cmd += ["-t", str(args.clip_duration)]
 
-    transcode_video = args.transcode
-    if transcode_video:
-        # 显式要求转码才转；不加 --scale 就保持原分辨率
-        log("注意: 已启用 --transcode（重新编码），高分辨率下速度可能跟不上实时。")
-        cmd += ["-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
-                "-pix_fmt", "yuv420p", "-g", str(args.fps * 2)]
-        if args.scale:
-            cmd += ["-vf", f"scale={args.scale.replace('x', ':')}"]
-    else:
-        cmd += ["-c:v", "copy"]
+    inputs = cmd + ["-map", "0:V:0", "-map", "0:a:0?"]
+    def video_args(compat, cpu=False):
+        if compat:
+            width, height = args.cloud_size.split("x")
+            rate = args.cloud_rate
+            filters = (f"fps={args.fps},scale={width}:{height}:force_original_aspect_ratio=decrease:"
+                       f"force_divisible_by=2:reset_sar=1:flags=fast_bilinear,"
+                       f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p")
+            common = ["-profile:v", "main", "-g", str(args.fps * 2), "-bf", "0",
+                      "-b:v", f"{rate}k", "-maxrate", f"{rate}k", "-bufsize", f"{rate*2}k"]
+            if not cpu:
+                for enc in ("h264_nvenc", "h264_qsv", "h264_amf"):
+                    try:
+                        test = subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i",
+                            f"color=s={args.cloud_size}:r={args.fps}", "-frames:v", "2",
+                            "-c:v", enc, *common, "-f", "null", "-"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+                        if not test.returncode:
+                            return ["-vf", filters, "-c:v", enc, *common]
+                    except subprocess.TimeoutExpired:
+                        continue
+            return ["-vf", filters, "-c:v", "libx264", "-preset", "veryfast",
+                    "-tune", "zerolatency", *common]
+        if args.transcode:
+            opts = ["-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
+                    "-pix_fmt", "yuv420p", "-g", str(args.fps * 2)]
+            if args.scale:
+                opts += ["-vf", f"scale={args.scale.replace('x', ':')}"]
+            return opts
+        return ["-c:v", "copy"]
 
+    video_opts = video_args(safe)
+    decode = []
+    if (safe and os.name == "nt" and codec == "hevc" and isinstance(w, int)
+            and w >= 3840 and info.get("pix_fmt") in ("yuv420p", "yuvj420p")):
+        accel = ["-hwaccel", "d3d11va", "-hwaccel_output_format", "d3d11"]
+        filters = video_opts[1].replace(",scale=", ",hwdownload,format=nv12,scale=", 1)
+        try:
+            check = subprocess.run([ffmpeg, "-v", "error", *accel, "-i", video,
+                                    "-vf", filters, "-frames:v", "2", "-an", "-f", "null", "-"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6)
+            if check.returncode == 0:
+                decode = accel
+                video_opts[1] = filters
+                log("已启用 D3D11 硬件解码")
+        except subprocess.TimeoutExpired:
+            pass
+    cmd = []
     if args.no_audio:
         cmd += ["-an"]
     elif args.audio_aac or scheme == "srt" or scheme in ("rtmp", "rtmps"):
@@ -538,9 +549,13 @@ def run_push(ffmpeg: str, ffprobe: str, videos: list, args) -> int:
     else:
         cmd += ["-c:a", "copy"]
 
+    if rtmp and not args.no_audio:
+        cmd += ["-ar", "44100", "-ac", "2"]
     cmd += fmt_args
     if scheme in ("rtmp", "rtmps"):
         cmd += ["-flvflags", "no_duration_filesize"]
+    if rtmp:
+        cmd += ["-rw_timeout", "15000000"]
     cmd += [url]
 
     log("")
@@ -550,7 +565,7 @@ def run_push(ffmpeg: str, ffprobe: str, videos: list, args) -> int:
     print("=" * 62, flush=True)
     print("推流成功后，用云端控制台给出的拉流地址（FLV / M3U8 / RTMP / SRT）", flush=True)
     print("填到分析服务器上即可。可用「检测拉流地址」确认云端是否已收到流。", flush=True)
-    print("断线会自动重连（Ctrl+C 停止）\n", flush=True)
+    log("断线重连已关闭" if args.no_reconnect else "连续失败最多尝试 3 次")
 
     log_file = os.path.join(APP_DIR, "ffmpeg_push.log")
     try:
@@ -577,8 +592,25 @@ def run_push(ffmpeg: str, ffprobe: str, videos: list, args) -> int:
         logf = open(log_file, "a", encoding="utf-8")
         logf.write(f"\n===== 第 {attempt} 次推流  {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n")
         logf.flush()
-        proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT)
+        enc = video_opts[video_opts.index("-c:v") + 1]
+        log(f"兼容转码 H.264 · {args.cloud_size} · {args.fps}fps · {args.cloud_rate}kbps · {enc}"
+            if safe else f"视频输出：{enc}")
+        proc = subprocess.Popen(inputs[:1] + decode + inputs[1:] + video_opts + cmd, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+        from collections import deque
+        tail = deque(maxlen=100)
+        next_report = 0
         try:
+            for line in proc.stdout:
+                line = mask_url(line.replace(url, "[推流地址]"))
+                tail.append(line)
+                if line.startswith("frame="):
+                    if time.monotonic() < next_report:
+                        continue
+                    next_report = time.monotonic() + 5
+                    log(line.strip())
+                logf.write(line)
+                logf.flush()
             proc.wait()
         except KeyboardInterrupt:
             log("正在停止 ...")
@@ -594,18 +626,14 @@ def run_push(ffmpeg: str, ffprobe: str, videos: list, args) -> int:
         rc = proc.returncode
         if rc in (0, None):
             if args.clip_duration and not args.no_loop:
+                attempt = 0
                 log("选定片段播完，重新从片段起点推流")
                 continue
             log("推流正常结束（视频播完且未循环）")
             return 0
 
         # ---- 失败诊断 + 重连判定
-        detail = ""
-        try:
-            with open(log_file, encoding="utf-8", errors="replace") as f:
-                detail = f.read()
-        except Exception:
-            pass
+        detail = "".join(tail)
         low = detail.lower()
 
         secs, br = last_stats(detail)
@@ -613,19 +641,33 @@ def run_push(ffmpeg: str, ffprobe: str, videos: list, args) -> int:
             log(f"本次已推送 {secs} 秒（平均 {br/1000:.1f} Mbps）后被断开。")
 
         # auth/地址类错误不重试（重试也没用）
-        if "401" in detail or "403" in detail or "unauthorized" in low:
+        if re.search(r"unauthorized|forbidden|authentication failed|(?:http|error|status|returned|server)[^\n]{0,15}\b(?:401|403)\b", low):
             log("推流失败：鉴权错误 —— 推流地址/auth_key 无效或已过期，请在云端重新生成。")
             return 1
         if "connection refused" in low or "no route to host" in low:
             log("推流失败：连不上云端 —— 检查网络、防火墙或推流地址域名。")
             return 1
 
-        # 其余（对端断开/带宽抖动/超时）一律自动重连
-        last = [l for l in detail.strip().splitlines() if l.strip()][-1:] 
-        log(f"云端断开了连接（第 {attempt} 次）。最近一行输出：{last[0][:120] if last else '无'}")
-        if args.no_reconnect:
-            log("已启用 --no-reconnect，停止推流。详情见 ffmpeg_push.log")
+        reset = any(x in low for x in ("10054", "end of file", "broken pipe", "connection reset"))
+        if reset:
+            log("连接被关闭，请核对云端编码限制、推流权限及是否有同名流。")
+        else:
+            error = next((x for x in reversed(detail.splitlines()) if "error" in x.lower()), "详见 ffmpeg_push.log")
+            log("推流失败：" + error[:180])
+        if args.no_reconnect or attempt >= 3:
+            log("已停止重试，请检查地址有效期、网络及云端日志。")
             return 1
+        if auto and not safe and reset:
+            log("原画连接中断，切换 H.264 兼容模式")
+            safe = True
+            video_opts = video_args(True)
+        elif decode and not reset:
+            log("切换为软件解码")
+            decode = []
+            video_opts = video_args(True)
+        elif safe and enc != "libx264" and not reset and enc in low:
+            log("尝试使用 CPU 编码")
+            video_opts = video_args(True, cpu=True)
         wait = min(2 + attempt, 10)
         log(f"{wait} 秒后自动重连（保持服务器端有流）…")
         time.sleep(wait)
@@ -669,6 +711,9 @@ def main():
     parser.add_argument("--ffmpeg-path", default="", help="ffmpeg/ffprobe 所在目录（不在 PATH 时指定）")
     parser.add_argument("--mediamtx-path", default="", help="已有 mediamtx 可执行文件路径（跳过自动下载）")
     # ---- 云端转发相关（异地测试用）
+    parser.add_argument("--cloud-mode", choices=["auto", "safe", "copy"], default="auto")
+    parser.add_argument("--cloud-size", choices=["1280x720", "1920x1080"], default="1280x720")
+    parser.add_argument("--cloud-rate", type=int, choices=[1500, 2500, 4000, 6000], default=2500)
     parser.add_argument("--push-url", default="",
                         help="推流到外部流媒体服务（云端中转）。支持 rtmp:// rtmps:// srt:// 地址，"
                              "如 rtmp://push.xxx.cn/live/stream?auth_key=xxx")
